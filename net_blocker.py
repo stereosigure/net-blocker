@@ -1,10 +1,12 @@
 import ctypes
 import hashlib
 import os
+import queue
 import subprocess
 import sys
 import threading
 import tkinter as tk
+from ctypes import wintypes
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
@@ -46,15 +48,20 @@ TRANSLATIONS = {
     "en": {
         "title": "NetBlocker — Windows Firewall Folder Blocker",
         "folder_label": "Program folder:",
-        "folder_placeholder": "No folder selected",
+        "folder_placeholder": "No folder selected (or drag & drop here)",
         "browse_btn": "Browse...",
         "subfolders_cb": "Include all .exe files in subfolders",
         "found_title": "Found executable files (.exe)",
+        "search_placeholder": "Search .exe...",
+        "filter_all": "All",
+        "filter_blocked": "Blocked",
+        "filter_allowed": "Allowed",
         "select_all": "Select all",
         "deselect_all": "Deselect all",
-        "empty_list": "List is empty. Select a folder to scan for .exe files.",
-        "status_ready": "Ready. Select a program folder.",
-        "status_scanning": "Scanning folder and checking Windows Firewall...",
+        "empty_list": "List is empty.\nSelect a folder or drag & drop a folder / .exe file here.",
+        "no_matches": "No files match your search or filter.",
+        "status_ready": "Ready. Select a program folder or drag & drop it here.",
+        "status_scanning": "Scanning and checking Windows Firewall...",
         "status_found": "Found .exe files: {total}  |  Blocked: {blocked}",
         "status_blocking": "Blocking ({idx}/{total}): {name}",
         "status_unblocking": "Unblocking ({idx}/{total}): {name}",
@@ -66,6 +73,7 @@ TRANSLATIONS = {
         "err_danger_title": "Unsafe folder",
         "err_root_msg": "You cannot select the root of a drive:\n{folder}\n\nPlease select a specific program folder.",
         "err_sys_msg": "You selected a system folder:\n{folder}\n\nBlocking all .exe files here may break Windows.",
+        "err_drop_msg": "Please drop a folder or .exe file(s).",
         "confirm_title": "Confirmation",
         "confirm_block": "Block incoming and outgoing internet access for {count} selected file(s)?",
         "done_title": "Done",
@@ -77,15 +85,20 @@ TRANSLATIONS = {
     "ru": {
         "title": "NetBlocker — Блокировщик доступа в интернет (Windows Firewall)",
         "folder_label": "Папка с программой:",
-        "folder_placeholder": "Папка не выбрана",
+        "folder_placeholder": "Папка не выбрана (или перетащите её сюда)",
         "browse_btn": "Выбрать папку...",
         "subfolders_cb": "Включить все .exe во вложенных подпапках",
         "found_title": "Найденные исполняемые файлы (.exe)",
+        "search_placeholder": "Поиск .exe...",
+        "filter_all": "Все",
+        "filter_blocked": "Заблокированы",
+        "filter_allowed": "Открыты",
         "select_all": "Выбрать все",
         "deselect_all": "Снять все",
-        "empty_list": "Список пуст. Выберите папку, чтобы найти файлы .exe",
-        "status_ready": "Готов к работе. Выберите папку с программой.",
-        "status_scanning": "Сканирование папки и проверка Брандмауэра Windows...",
+        "empty_list": "Список пуст.\nВыберите папку или перетащите папку / .exe файл прямо в это окно.",
+        "no_matches": "По вашему запросу ничего не найдено.",
+        "status_ready": "Готов к работе. Выберите папку или перетащите её в окно.",
+        "status_scanning": "Сканирование и проверка Брандмауэра Windows...",
         "status_found": "Найдено .exe файлов: {total}  |  Заблокировано: {blocked}",
         "status_blocking": "Блокировка ({idx}/{total}): {name}",
         "status_unblocking": "Разблокировка ({idx}/{total}): {name}",
@@ -97,6 +110,7 @@ TRANSLATIONS = {
         "err_danger_title": "Опасная папка",
         "err_root_msg": "Нельзя выбирать корневую директорию диска:\n{folder}\n\nВыберите конкретную папку с нужной программой.",
         "err_sys_msg": "Вы выбрали системную папку:\n{folder}\n\nБлокировка всех .exe в этой папке может нарушить работу Windows.",
+        "err_drop_msg": "Перетащите папку или один/несколько файлов .exe.",
         "confirm_title": "Подтверждение",
         "confirm_block": "Заблокировать входящий и исходящий интернет-трафик для {count} выбранных файлов?",
         "done_title": "Успешно",
@@ -118,7 +132,6 @@ class ToolTip:
         self.tip_window: tk.Toplevel | None = None
         self.after_id: str | None = None
 
-        # Привязываем ко всем внутренним частям CTkCheckBox
         targets = [widget]
         for attr in ("_text_label", "_canvas"):
             sub = getattr(widget, attr, None)
@@ -187,11 +200,10 @@ def truncate_path(path_str: str, max_len: int = MAX_PATH_DISPLAY_LEN) -> str:
         return path_str
 
     filename = os.path.basename(path_str)
-    # Если само имя файла слишком длинное — обрезаем с конца
     if len(filename) + 6 >= max_len:
         return path_str[: max_len - 3] + "..."
 
-    keep_start = max_len - len(filename) - 4  # 4 символа под '...\ '
+    keep_start = max_len - len(filename) - 4
     if keep_start < 6:
         return "..." + os.sep + filename
 
@@ -269,19 +281,23 @@ class NetBlockerApp(ctk.CTk):
         super().__init__()
         ctk.set_appearance_mode("dark")
 
-        self.lang = "en"  # Язык по умолчанию — английский
+        self.lang = "en"
         self.target_dir: Path | None = None
         self.exe_items: list[dict] = []
         self.include_subfolders = ctk.BooleanVar(value=True)
+        self.search_var = ctk.StringVar(value="")
+        self.filter_mode = "all"  # "all" | "blocked" | "allowed"
         self.is_busy = False
+        self._drop_queue: queue.Queue = queue.Queue()
 
         self.title(self.t("title"))
-        self.geometry("820x600")
-        self.minsize(720, 520)
+        self.geometry("840x640")
+        self.minsize(740, 540)
         self.configure(fg_color=COLORS["bg"])
 
-        # Устанавливаем чёткую иконку напрямую через Windows API (после инициализации customtkinter)
         self.after(300, self._set_icons)
+        self.after(350, self._setup_drag_and_drop)
+        self.after(100, self._poll_drop_queue)
 
         self._build_ui()
         self._apply_language()
@@ -295,21 +311,121 @@ class NetBlockerApp(ctk.CTk):
             user32 = ctypes.windll.user32
             hwnd = user32.GetParent(self.winfo_id())
 
-            # Системные размеры под текущий масштаб Windows (100% / 125% / 150%)
             sm_w, sm_h = user32.GetSystemMetrics(49), user32.GetSystemMetrics(50)
             big_w, big_h = user32.GetSystemMetrics(11), user32.GetSystemMetrics(12)
 
-            # IMAGE_ICON = 1, LR_LOADFROMFILE = 0x00000010
             hicon_small = user32.LoadImageW(0, ico_file, 1, sm_w, sm_h, 0x00000010)
             hicon_big = user32.LoadImageW(0, ico_file, 1, big_w, big_h, 0x00000010)
 
-            # WM_SETICON = 0x0080 (0 = заголовок окна, 1 = панель задач и Alt+Tab)
             if hicon_small:
                 user32.SendMessageW(hwnd, 0x0080, 0, hicon_small)
             if hicon_big:
                 user32.SendMessageW(hwnd, 0x0080, 1, hicon_big)
         except Exception:
             pass
+
+    def _setup_drag_and_drop(self):
+        try:
+            self.update_idletasks()
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+            comctl32 = ctypes.WinDLL("comctl32", use_last_error=True)
+
+            user32.GetParent.argtypes = [wintypes.HWND]
+            user32.GetParent.restype = wintypes.HWND
+
+            user32.ChangeWindowMessageFilterEx.argtypes = [
+                wintypes.HWND, wintypes.UINT, wintypes.DWORD, ctypes.c_void_p
+            ]
+            user32.ChangeWindowMessageFilterEx.restype = wintypes.BOOL
+
+            shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
+            shell32.DragAcceptFiles.restype = None
+
+            shell32.DragQueryFileW.argtypes = [
+                wintypes.HANDLE, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT
+            ]
+            shell32.DragQueryFileW.restype = wintypes.UINT
+
+            shell32.DragFinish.argtypes = [wintypes.HANDLE]
+            shell32.DragFinish.restype = None
+
+            SUBCLASSPROC = ctypes.WINFUNCTYPE(
+                ctypes.c_ssize_t,  # LRESULT
+                wintypes.HWND,     # hWnd
+                wintypes.UINT,     # uMsg
+                wintypes.WPARAM,   # wParam
+                wintypes.LPARAM,   # lParam
+                ctypes.c_size_t,   # uIdSubclass
+                ctypes.c_size_t,   # dwRefData
+            )
+
+            comctl32.SetWindowSubclass.argtypes = [
+                wintypes.HWND, SUBCLASSPROC, ctypes.c_size_t, ctypes.c_size_t
+            ]
+            comctl32.SetWindowSubclass.restype = wintypes.BOOL
+
+            comctl32.DefSubclassProc.argtypes = [
+                wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+            ]
+            comctl32.DefSubclassProc.restype = ctypes.c_ssize_t
+
+            hwnd = user32.GetParent(self.winfo_id()) or self.winfo_id()
+
+            # Обход UIPI (чтобы перетаскивание работало в окне с правами Администратора)
+            for msg in (0x0233, 0x004A, 0x0049):
+                user32.ChangeWindowMessageFilterEx(hwnd, msg, 1, None)
+            shell32.DragAcceptFiles(hwnd, True)
+
+            def _subclass_proc(h, msg, wparam, lparam, uid, ref):
+                if msg == 0x0233:  # WM_DROPFILES
+                    try:
+                        hdrop = wintypes.HANDLE(wparam)
+                        count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                        paths = []
+                        for i in range(count):
+                            length = shell32.DragQueryFileW(hdrop, i, None, 0)
+                            buf = ctypes.create_unicode_buffer(length + 1)
+                            shell32.DragQueryFileW(hdrop, i, buf, length + 1)
+                            if buf.value:
+                                paths.append(Path(buf.value).resolve())
+                        shell32.DragFinish(hdrop)
+                        if paths:
+                            self._drop_queue.put(paths)
+                    except Exception:
+                        pass
+                    return 0
+                return comctl32.DefSubclassProc(h, msg, wparam, lparam)
+
+            self._dnd_proc = SUBCLASSPROC(_subclass_proc)
+            comctl32.SetWindowSubclass(hwnd, self._dnd_proc, 1, 0)
+        except Exception:
+            pass
+
+    def _poll_drop_queue(self):
+        try:
+            while not self._drop_queue.empty():
+                paths = self._drop_queue.get_nowait()
+                if not self.is_busy:
+                    self._handle_dropped_paths(paths)
+        except Exception:
+            pass
+        self.after(100, self._poll_drop_queue)
+
+    def _handle_dropped_paths(self, paths: list[Path]):
+        dirs = [p for p in paths if p.is_dir()]
+        if dirs:
+            self._load_folder(dirs[0])
+            return
+
+        exes = [p for p in paths if p.is_file() and p.suffix.lower() == ".exe"]
+        if exes:
+            self.target_dir = exes[0].parent
+            self._set_path_text(str(self.target_dir), muted=False)
+            self._populate_exe_list(sorted(exes))
+            return
+
+        messagebox.showinfo(self.t("confirm_title"), self.t("err_drop_msg"))
 
     def t(self, key: str, **kwargs) -> str:
         text = TRANSLATIONS[self.lang][key]
@@ -415,7 +531,7 @@ class NetBlockerApp(ctk.CTk):
             fg_color=COLORS["secondary"],
             text_color=COLORS["text"],
             corner_radius=10,
-            width=28,
+            width=32,
             height=20,
         )
         self.count_badge.pack(side="left", padx=(8, 0))
@@ -435,6 +551,40 @@ class NetBlockerApp(ctk.CTk):
         )
         self.toggle_all_btn.pack(side="right")
 
+        # Панель поиска и фильтров
+        filter_row = ctk.CTkFrame(self.list_card, fg_color="transparent")
+        filter_row.pack(fill="x", padx=14, pady=(0, 8))
+
+        self.search_entry = ctk.CTkEntry(
+            filter_row,
+            textvariable=self.search_var,
+            height=30,
+            fg_color=COLORS["list_bg"],
+            border_color=COLORS["border"],
+            text_color=COLORS["text"],
+            placeholder_text_color=COLORS["muted"],
+            font=("Segoe UI", 12),
+            corner_radius=6,
+        )
+        self.search_entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        self.search_var.trace_add("write", lambda *_: self._apply_filters())
+
+        self.filter_switch = ctk.CTkSegmentedButton(
+            filter_row,
+            values=["All", "Blocked", "Allowed"],
+            command=self._on_filter_change,
+            height=30,
+            fg_color=COLORS["list_bg"],
+            selected_color=COLORS["accent"],
+            selected_hover_color=COLORS["accent_hover"],
+            unselected_color=COLORS["list_bg"],
+            unselected_hover_color=COLORS["secondary"],
+            text_color=COLORS["text"],
+            font=("Segoe UI", 11, "bold"),
+        )
+        self.filter_switch.set("All")
+        self.filter_switch.pack(side="right")
+
         # Скроллируемая область списка
         self.scroll_frame = ctk.CTkScrollableFrame(
             self.list_card,
@@ -450,8 +600,9 @@ class NetBlockerApp(ctk.CTk):
             text="",
             font=("Segoe UI", 13),
             text_color=COLORS["muted"],
+            justify="center",
         )
-        self.empty_label.pack(pady=110)
+        self.empty_label.pack(pady=100)
 
         # Прогресс-бар
         self.progress = ctk.CTkProgressBar(
@@ -512,14 +663,33 @@ class NetBlockerApp(ctk.CTk):
         self.lang = value.lower()
         self._apply_language()
 
+    def _on_filter_change(self, value: str):
+        if value == self.t("filter_blocked"):
+            self.filter_mode = "blocked"
+        elif value == self.t("filter_allowed"):
+            self.filter_mode = "allowed"
+        else:
+            self.filter_mode = "all"
+        self._apply_filters()
+
     def _apply_language(self):
         self.title(self.t("title"))
         self.folder_label.configure(text=self.t("folder_label"))
         self.browse_btn.configure(text=self.t("browse_btn"))
         self.subfolders_cb.configure(text=self.t("subfolders_cb"))
         self.found_label.configure(text=self.t("found_title"))
+        self.search_entry.configure(placeholder_text=self.t("search_placeholder"))
         self.block_btn.configure(text=self.t("block_btn"))
         self.unblock_btn.configure(text=self.t("unblock_btn"))
+
+        filter_values = [self.t("filter_all"), self.t("filter_blocked"), self.t("filter_allowed")]
+        self.filter_switch.configure(values=filter_values)
+        mode_map = {
+            "all": self.t("filter_all"),
+            "blocked": self.t("filter_blocked"),
+            "allowed": self.t("filter_allowed"),
+        }
+        self.filter_switch.set(mode_map[self.filter_mode])
 
         if not self.target_dir:
             self._set_path_text(self.t("folder_placeholder"), muted=True)
@@ -527,10 +697,14 @@ class NetBlockerApp(ctk.CTk):
             if self.empty_label.winfo_exists():
                 self.empty_label.configure(text=self.t("empty_list"))
         else:
-            blocked_cnt = sum(1 for item in self.exe_items if item["blocked"])
+            blocked_cnt = sum(1 for item in self.exe_items if item["blocked"] is True)
             self.status_label.configure(
                 text=self.t("status_found", total=len(self.exe_items), blocked=blocked_cnt)
             )
+            if self.empty_label.winfo_exists():
+                self.empty_label.configure(
+                    text=self.t("no_matches") if self.exe_items else self.t("empty_list")
+                )
 
         self._update_toggle_btn_text()
         for item in self.exe_items:
@@ -565,16 +739,66 @@ class NetBlockerApp(ctk.CTk):
                 text_color=COLORS["allowed_fg"],
             )
 
+    def _get_visible_items(self) -> list[dict]:
+        return [item for item in self.exe_items if item["visible"]]
+
+    def _apply_filters(self):
+        if not self.exe_items:
+            return
+
+        query = self.search_var.get().strip().lower()
+        visible_count = 0
+
+        for item in self.exe_items:
+            matches_search = not query or (query in item["rel"].lower())
+            if self.filter_mode == "blocked":
+                matches_filter = item["blocked"] is True
+            elif self.filter_mode == "allowed":
+                matches_filter = item["blocked"] is False
+            else:
+                matches_filter = True
+
+            should_show = matches_search and matches_filter
+            item["visible"] = should_show
+
+            if should_show:
+                visible_count += 1
+                if not item["row"].winfo_ismapped():
+                    item["row"].pack(fill="x", padx=6, pady=3)
+            else:
+                if item["row"].winfo_ismapped():
+                    item["row"].pack_forget()
+
+        total = len(self.exe_items)
+        if visible_count == total:
+            self.count_badge.configure(text=str(total))
+        else:
+            self.count_badge.configure(text=f"{visible_count}/{total}")
+
+        if visible_count == 0:
+            self.empty_label.configure(text=self.t("no_matches"))
+            if not self.empty_label.winfo_ismapped():
+                self.empty_label.pack(pady=100)
+        else:
+            if self.empty_label.winfo_ismapped():
+                self.empty_label.pack_forget()
+
+        self._update_toggle_btn_text()
+
     def _update_toggle_btn_text(self):
-        all_checked = bool(self.exe_items) and all(item["var"].get() for item in self.exe_items)
+        visible = self._get_visible_items()
+        all_checked = bool(visible) and all(item["var"].get() for item in visible)
         self.toggle_all_btn.configure(
             text=self.t("deselect_all") if all_checked else self.t("select_all")
         )
 
     def toggle_select_all(self):
-        all_checked = all(item["var"].get() for item in self.exe_items)
+        visible = self._get_visible_items()
+        if not visible:
+            return
+        all_checked = all(item["var"].get() for item in visible)
         new_state = not all_checked
-        for item in self.exe_items:
+        for item in visible:
             item["var"].set(new_state)
         self._update_toggle_btn_text()
 
@@ -582,9 +806,9 @@ class NetBlockerApp(ctk.CTk):
         folder_path = filedialog.askdirectory(title=self.t("folder_label"))
         if not folder_path:
             return
+        self._load_folder(Path(folder_path).resolve())
 
-        folder = Path(folder_path).resolve()
-
+    def _load_folder(self, folder: Path):
         if folder.parent == folder:
             messagebox.showerror(
                 self.t("err_danger_title"), self.t("err_root_msg", folder=folder)
@@ -606,10 +830,6 @@ class NetBlockerApp(ctk.CTk):
         if not self.target_dir:
             return
 
-        for widget in self.scroll_frame.winfo_children():
-            widget.destroy()
-        self.exe_items.clear()
-
         found: list[Path] = []
         if self.include_subfolders.get():
             for root, _, files in os.walk(self.target_dir):
@@ -622,30 +842,40 @@ class NetBlockerApp(ctk.CTk):
                     found.append(item)
 
         found.sort()
+        self._populate_exe_list(found)
+
+    def _populate_exe_list(self, found: list[Path]):
+        for widget in self.scroll_frame.winfo_children():
+            if widget is not self.empty_label:
+                widget.destroy()
+        self.exe_items.clear()
+
+        self.search_var.set("")
         self.count_badge.configure(text=str(len(found)))
 
         if not found:
-            self.empty_label = ctk.CTkLabel(
-                self.scroll_frame,
-                text=self.t("empty_list"),
-                font=("Segoe UI", 13),
-                text_color=COLORS["muted"],
-            )
-            self.empty_label.pack(pady=110)
+            self.empty_label.configure(text=self.t("empty_list"))
+            if not self.empty_label.winfo_ismapped():
+                self.empty_label.pack(pady=100)
             self.block_btn.configure(state="disabled")
             self.unblock_btn.configure(state="disabled")
             self.toggle_all_btn.configure(state="disabled")
             self.status_label.configure(text=self.t("status_found", total=0, blocked=0))
             return
 
+        if self.empty_label.winfo_ismapped():
+            self.empty_label.pack_forget()
+
         for exe in found:
-            rel = str(exe.relative_to(self.target_dir))
+            try:
+                rel = str(exe.relative_to(self.target_dir))
+            except Exception:
+                rel = exe.name
             display_text = truncate_path(rel, MAX_PATH_DISPLAY_LEN)
 
             row = ctk.CTkFrame(self.scroll_frame, fg_color="transparent")
             row.pack(fill="x", padx=6, pady=3)
 
-            # Сначала упаковываем статус справа, чтобы он никогда не обрезался
             badge = ctk.CTkLabel(
                 row,
                 text=self.t("badge_checking"),
@@ -675,11 +905,18 @@ class NetBlockerApp(ctk.CTk):
             )
             cb.pack(side="left", fill="x", expand=True)
 
-            # Всплывающая подсказка с полным путём при наведении
             ToolTip(cb, str(exe))
 
             self.exe_items.append(
-                {"path": exe, "var": var, "badge": badge, "blocked": False}
+                {
+                    "path": exe,
+                    "rel": rel,
+                    "row": row,
+                    "var": var,
+                    "badge": badge,
+                    "blocked": None,
+                    "visible": True,
+                }
             )
 
         self.block_btn.configure(state="normal")
@@ -701,6 +938,7 @@ class NetBlockerApp(ctk.CTk):
                 blocked_count += 1
             self.after(0, self._update_badge, item["badge"], is_blocked)
 
+        self.after(0, self._apply_filters)
         self.after(
             0,
             lambda: self.status_label.configure(
@@ -717,7 +955,7 @@ class NetBlockerApp(ctk.CTk):
         self.toggle_all_btn.configure(state=state)
 
     def _get_selected_exes(self) -> list[Path]:
-        return [item["path"] for item in self.exe_items if item["var"].get()]
+        return [item["path"] for item in self.exe_items if item["visible"] and item["var"].get()]
 
     def start_block(self):
         selected = self._get_selected_exes()
