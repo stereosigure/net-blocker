@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import threading
+import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
@@ -11,6 +12,7 @@ import customtkinter as ctk
 
 RULE_PREFIX = "NetBlocker"
 ICON_FILENAME = "icon.ico"
+MAX_PATH_DISPLAY_LEN = 58
 
 # Системные папки, которые нельзя блокировать целиком
 FORBIDDEN_DIRS = {
@@ -104,6 +106,96 @@ TRANSLATIONS = {
         "no_selected": "Файлы не выбраны. Отметьте галочкой хотя бы один .exe.",
     },
 }
+
+
+class ToolTip:
+    """Всплывающая подсказка с полным путём при наведении на элемент."""
+
+    def __init__(self, widget, text: str, delay: int = 350):
+        self.widget = widget
+        self.text = text
+        self.delay = delay
+        self.tip_window: tk.Toplevel | None = None
+        self.after_id: str | None = None
+
+        # Привязываем ко всем внутренним частям CTkCheckBox
+        targets = [widget]
+        for attr in ("_text_label", "_canvas"):
+            sub = getattr(widget, attr, None)
+            if sub is not None:
+                targets.append(sub)
+
+        for target in targets:
+            target.bind("<Enter>", self._schedule, add="+")
+            target.bind("<Leave>", self._hide, add="+")
+            target.bind("<ButtonPress>", self._hide, add="+")
+
+    def _schedule(self, event=None):
+        self._cancel()
+        self.after_id = self.widget.after(self.delay, self._show)
+
+    def _cancel(self):
+        if self.after_id:
+            try:
+                self.widget.after_cancel(self.after_id)
+            except Exception:
+                pass
+            self.after_id = None
+
+    def _show(self):
+        if self.tip_window or not self.text:
+            return
+        try:
+            x = self.widget.winfo_pointerx() + 14
+            y = self.widget.winfo_pointery() + 18
+        except Exception:
+            return
+
+        tw = tk.Toplevel(self.widget)
+        tw.wm_overrideredirect(True)
+        tw.wm_attributes("-topmost", True)
+        tw.wm_geometry(f"+{x}+{y}")
+
+        frame = tk.Frame(tw, bg=COLORS["border"], padx=1, pady=1)
+        frame.pack()
+        label = tk.Label(
+            frame,
+            text=self.text,
+            bg=COLORS["card"],
+            fg=COLORS["text"],
+            font=("Consolas", 9),
+            padx=8,
+            pady=4,
+            justify="left",
+        )
+        label.pack()
+        self.tip_window = tw
+
+    def _hide(self, event=None):
+        self._cancel()
+        if self.tip_window:
+            try:
+                self.tip_window.destroy()
+            except Exception:
+                pass
+            self.tip_window = None
+
+
+def truncate_path(path_str: str, max_len: int = MAX_PATH_DISPLAY_LEN) -> str:
+    """Сокращает длинный путь через '...', сохраняя начало и имя .exe файла."""
+    if len(path_str) <= max_len:
+        return path_str
+
+    filename = os.path.basename(path_str)
+    # Если само имя файла слишком длинное — обрезаем с конца
+    if len(filename) + 6 >= max_len:
+        return path_str[: max_len - 3] + "..."
+
+    keep_start = max_len - len(filename) - 4  # 4 символа под '...\ '
+    if keep_start < 6:
+        return "..." + os.sep + filename
+
+    return f"{path_str[:keep_start]}...{os.sep}{filename}"
 
 
 def resource_path(filename: str) -> str:
@@ -548,13 +640,28 @@ class NetBlockerApp(ctk.CTk):
 
         for exe in found:
             rel = str(exe.relative_to(self.target_dir))
+            display_text = truncate_path(rel, MAX_PATH_DISPLAY_LEN)
+
             row = ctk.CTkFrame(self.scroll_frame, fg_color="transparent")
             row.pack(fill="x", padx=6, pady=3)
+
+            # Сначала упаковываем статус справа, чтобы он никогда не обрезался
+            badge = ctk.CTkLabel(
+                row,
+                text=self.t("badge_checking"),
+                font=("Segoe UI", 11, "bold"),
+                fg_color=COLORS["secondary"],
+                text_color=COLORS["muted"],
+                corner_radius=6,
+                width=110,
+                height=22,
+            )
+            badge.pack(side="right", padx=(8, 4))
 
             var = ctk.BooleanVar(value=True)
             cb = ctk.CTkCheckBox(
                 row,
-                text=rel,
+                text=display_text,
                 variable=var,
                 command=self._update_toggle_btn_text,
                 fg_color=COLORS["accent"],
@@ -568,17 +675,8 @@ class NetBlockerApp(ctk.CTk):
             )
             cb.pack(side="left", fill="x", expand=True)
 
-            badge = ctk.CTkLabel(
-                row,
-                text=self.t("badge_checking"),
-                font=("Segoe UI", 11, "bold"),
-                fg_color=COLORS["secondary"],
-                text_color=COLORS["muted"],
-                corner_radius=6,
-                width=105,
-                height=22,
-            )
-            badge.pack(side="right", padx=(8, 4))
+            # Всплывающая подсказка с полным путём при наведении
+            ToolTip(cb, str(exe))
 
             self.exe_items.append(
                 {"path": exe, "var": var, "badge": badge, "blocked": False}
