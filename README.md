@@ -2,7 +2,7 @@
 
 A simple Windows tool to block or unblock internet access for all or specific `.exe` files in a selected folder using **Windows Firewall**.
 
-<img width="836" height="634" alt="{B6ECEBBB-E716-4617-A8EE-C0D893382E4C}" src="https://github.com/user-attachments/assets/f65f6d65-106b-4c4f-911f-56dfa96d91b8" />
+<img width="836" height="639" alt="{A78760D3-D368-4F6B-9AA6-F78601F916BB}" src="https://github.com/user-attachments/assets/1484c994-f299-48df-b170-c07064e54b4a" />
 
 ## Download
 
